@@ -75,3 +75,40 @@ def test_chat_is_locked_during_export(client, designed):
     client.app.state.exporting.add("stroop")
     assert client.post(f"{designed}/chat", json={"message": "hi"}).status_code == 409
     assert client.post(f"{designed}/validate").status_code == 409
+
+
+HTML = ('<html><head><script src="https://unpkg.com/jspsych@8"></script>'
+        '<script src="https://unpkg.com/@jspsych/plugin-html-keyboard-response@2"></script></head>'
+        '<body><script src="experiment.js"></script></body></html>')
+JSPSYCH = [
+    {"path": "index.html", "content": HTML},
+    {"path": "experiment.js", "content": "const jsPsych = initJsPsych();\n"},
+    GOOD[1],
+]
+NO_CDN = [JSPSYCH[0] | {"content": HTML.replace("unpkg.com/jspsych@8", "example.com/jspsych.js")}] + JSPSYCH[1:]
+NO_EXPERIMENT = [JSPSYCH[0] | {"content": HTML.replace('src="experiment.js"', 'src="main.js"')}] + JSPSYCH[1:]
+
+
+@pytest.fixture
+def designed_jspsych(client, experiment, monkeypatch):
+    client.post("/api/experiments", json={"title": "Flanker", "framework": "jspsych", "method": "Arrows."})
+    model, _ = scripted(DESIGN_CHANGE)
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    client.post("/api/experiments/flanker/chat", json={"message": "Design it now."})
+    return "/api/experiments/flanker"
+
+
+def test_jspsych_export(client, home, designed_jspsych, monkeypatch):
+    model, prompts = coder(JSPSYCH)
+    use(monkeypatch, model)
+    assert client.post(f"{designed_jspsych}/validate").json()["status"] == "validated"
+    assert "jsPsych 8.x" in prompts[0]
+    code = home / "experiments" / "flanker" / "code"
+    assert (code / "index.html").read_text("utf-8") == HTML and (code / "experiment.js").exists()
+
+
+def test_jspsych_check_requires_cdn_and_experiment_script(client, designed_jspsych, monkeypatch):
+    model, prompts = coder(NO_CDN, NO_EXPERIMENT, JSPSYCH)
+    use(monkeypatch, model)
+    assert client.post(f"{designed_jspsych}/validate").json()["status"] == "validated"
+    assert "jsPsych 8 from the CDN" in prompts[1] and "load the experiment" in prompts[2]
