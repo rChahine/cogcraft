@@ -60,3 +60,14 @@ def test_rename_keeps_folder_and_method(client, home):
     assert renamed["updated"] >= created["updated"]
     assert (home / "experiments" / "stroop-task" / "method.md").read_text("utf-8") == STROOP["method"]
     assert client.patch("/api/experiments/stroop-task", json={"title": " "}).status_code == 422
+
+
+def test_delete_moves_folder_to_trash(client, home, tmp_path, monkeypatch):
+    trashed = []
+    monkeypatch.setattr("cogcraft.app.send2trash", lambda path: trashed.append(path.rename(tmp_path / "trash")))
+    client.post("/api/experiments", json=STROOP)
+    assert client.delete("/api/experiments/stroop-task").status_code == 204
+    assert not (home / "experiments" / "stroop-task").exists()
+    assert (tmp_path / "trash" / "method.md").read_text("utf-8") == STROOP["method"]
+    assert client.get("/api/experiments").json() == []
+    assert client.delete("/api/experiments/stroop-task").status_code == 404
