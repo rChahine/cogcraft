@@ -17,9 +17,14 @@ async function send(url: string, method: string, body: object) {
 
 function Home({ go }: { go: Go }) {
   const [experiments, setExperiments] = useState<Experiment[] | null>(null);
-  useEffect(() => {
-    fetch("/api/experiments").then((r) => r.json()).then(setExperiments);
-  }, []);
+  const load = () => fetch("/api/experiments").then((r) => r.json()).then(setExperiments);
+  useEffect(() => { load(); }, []);
+
+  async function remove(e: Experiment) {
+    if (!confirm(`Move "${e.title}" to the trash? You can restore its folder from the system trash.`)) return;
+    await fetch(`/api/experiments/${e.slug}`, { method: "DELETE" });
+    load();
+  }
 
   async function startNew() {
     const settings = await fetch("/api/settings").then((r) => r.json());
@@ -34,7 +39,7 @@ function Home({ go }: { go: Go }) {
         : experiments.length === 0 ? <p>No experiments yet.</p>
         : (
           <table>
-            <thead><tr><th>Title</th><th>Framework</th><th>Status</th><th>Last edited</th></tr></thead>
+            <thead><tr><th>Title</th><th>Framework</th><th>Status</th><th>Last edited</th><th></th></tr></thead>
             <tbody>
               {experiments.map((e) => (
                 <tr key={e.slug}>
@@ -42,6 +47,7 @@ function Home({ go }: { go: Go }) {
                   <td>{FRAMEWORKS[e.framework]}</td>
                   <td>{e.status === "draft" ? "Draft" : "Validated"}</td>
                   <td>{new Date(e.updated).toLocaleString()}</td>
+                  <td><button onClick={() => remove(e)} aria-label={`Delete ${e.title}`}>Delete</button></td>
                 </tr>
               ))}
             </tbody>

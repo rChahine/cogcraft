@@ -10,6 +10,7 @@ import keyring
 from fastapi import Body, FastAPI, HTTPException, Path as UrlPart
 from fastapi.staticfiles import StaticFiles
 from pydantic import StringConstraints
+from send2trash import send2trash
 from keyring.errors import PasswordDeleteError
 
 STATIC = Path(__file__).parent / "static"
@@ -78,6 +79,10 @@ def create_app(home: Path) -> FastAPI:
     def rename_experiment(title: Title, slug: str = Slug):
         experiment = json.loads((folder(slug) / "experiment.json").read_text("utf-8"))
         return save(slug, experiment | {"title": title, "updated": now()})
+
+    @app.delete("/api/experiments/{slug}", status_code=204)
+    def delete_experiment(slug: str = Slug):
+        send2trash(folder(slug))  # recoverable from the OS trash
 
     @app.get("/api/settings")
     def get_settings():
