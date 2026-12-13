@@ -5,7 +5,7 @@ description = "Design cognitive experiments with an AI agent and export them to 
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "pywebview", "keyring", "anthropic", "send2trash"]
+dependencies = ["fastapi", "uvicorn", "pywebview", "keyring", "anthropic", "send2trash", "pydantic-ai-slim[anthropic]>=1.56"]
 
 [project.scripts]
 cogcraft = "cogcraft.__main__:main"
