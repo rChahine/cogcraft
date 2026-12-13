@@ -8,10 +8,21 @@ from typing import Annotated, Literal
 import anthropic
 import keyring
 from fastapi import Body, FastAPI, HTTPException, Path as UrlPart
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic_ai import AgentRunResultEvent
+from pydantic_ai.messages import (
+    FunctionToolResultEvent, ModelMessagesTypeAdapter, ModelRequest, ModelResponse,
+    PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, UserPromptPart,
+)
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic import StringConstraints
 from send2trash import send2trash
 from keyring.errors import PasswordDeleteError
+
+from cogcraft.agent import MODEL, Turn, design_agent
+from cogcraft.design import Design, render
 
 STATIC = Path(__file__).parent / "static"
 KEYRING = ("cogcraft", "anthropic_api_key")
@@ -20,6 +31,28 @@ KEYRING = ("cogcraft", "anthropic_api_key")
 def check_key(key: str) -> None:
     """Raise anthropic.AuthenticationError if Anthropic rejects the key. Listing models costs no tokens."""
     anthropic.Anthropic(api_key=key, max_retries=0).models.list(limit=1)
+
+
+def make_model() -> AnthropicModel:
+    key = keyring.get_password(*KEYRING)
+    if key is None:
+        raise HTTPException(400, "Set your Anthropic API key in Settings first.")
+    return AnthropicModel(MODEL, provider=AnthropicProvider(api_key=key))
+
+
+def sse(event: dict) -> str:
+    return f"data: {json.dumps(event)}\n\n"
+
+
+def chat_view(messages) -> list[dict]:
+    """The chat as the researcher sees it: their prompts and the agent's text, without tool calls."""
+    view = []
+    for message in messages:
+        kinds = (UserPromptPart, "user") if isinstance(message, ModelRequest) else (TextPart, "agent")
+        text = "".join(part.content for part in message.parts if isinstance(part, kinds[0]) and isinstance(part.content, str))
+        if text:
+            view.append({"role": kinds[1], "text": text})
+    return view
 
 
 def slugify(title: str) -> str:
@@ -70,10 +103,52 @@ def create_app(home: Path) -> FastAPI:
         created = now()
         return save(slug, {"slug": slug, "title": title, "framework": framework, "status": "draft", "created": created, "updated": created})
 
+    def read_history(path: Path) -> list:
+        chat = path / "chat.json"
+        return ModelMessagesTypeAdapter.validate_json(chat.read_bytes()) if chat.exists() else []
+
+    def read_design(path: Path) -> Design | None:
+        design = path / "design.json"
+        return Design.model_validate_json(design.read_bytes()) if design.exists() else None
+
     @app.get("/api/experiments/{slug}")
     def open_experiment(slug: str = Slug):
         path = folder(slug)
-        return json.loads((path / "experiment.json").read_text("utf-8")) | {"method": (path / "method.md").read_text("utf-8")}
+        design = read_design(path)
+        return json.loads((path / "experiment.json").read_text("utf-8")) | {
+            "method": (path / "method.md").read_text("utf-8"),
+            "chat": chat_view(read_history(path)),
+            "scene": render(design) if design else None,
+        }
+
+    @app.post("/api/experiments/{slug}/chat")
+    def send_message(message: str = Body(embed=True, min_length=1), slug: str = Slug):
+        path = folder(slug)
+        experiment = json.loads((path / "experiment.json").read_text("utf-8"))
+        turn = Turn(experiment["framework"], (path / "method.md").read_text("utf-8"), read_design(path))
+        history, model = read_history(path), make_model()
+
+        async def events():
+            result = None
+            async with design_agent.run_stream_events(message, message_history=history, deps=turn, model=model) as run:
+                async for event in run:
+                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
+                        yield sse({"type": "text", "delta": event.part.content})
+                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                        yield sse({"type": "text", "delta": event.delta.content_delta})
+                    elif isinstance(event, FunctionToolResultEvent) and turn.design:
+                        yield sse({"type": "scene", "scene": render(turn.design)})
+                    elif isinstance(event, AgentRunResultEvent):
+                        result = event.result
+            # files are written only once the whole turn has succeeded
+            if turn.design:
+                (path / "design.json").write_text(turn.design.model_dump_json(indent=2), "utf-8")
+                (path / "workflow.excalidraw").write_text(json.dumps(render(turn.design), indent=1), "utf-8")
+            (path / "chat.json").write_bytes(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+            save(slug, experiment | {"updated": now()})
+            yield sse({"type": "done"})
+
+        return StreamingResponse(events(), media_type="text/event-stream")
 
     @app.patch("/api/experiments/{slug}")
     def rename_experiment(title: Title, slug: str = Slug):

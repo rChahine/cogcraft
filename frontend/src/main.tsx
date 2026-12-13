@@ -1,5 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Excalidraw } from "@excalidraw/excalidraw";
+import "@excalidraw/excalidraw/index.css";
 
 type Framework = "psychopy" | "jspsych";
 type Experiment = { slug: string; title: string; framework: Framework; status: "draft" | "validated"; updated: string };
@@ -96,12 +98,35 @@ function NewExperiment({ go }: { go: Go }) {
   );
 }
 
+type Message = { role: "user" | "agent"; text: string };
+type Scene = { elements: readonly object[]; appState: object };
+type OpenedExperiment = Experiment & { method: string; chat: Message[]; scene: Scene | null };
+
+function Diagram({ scene }: { scene: Scene }) {
+  // remounted on every new scene: the Diagram is read-only, so there is no local state to keep
+  return (
+    <div style={{ height: "100%" }}>
+      <Excalidraw
+        key={JSON.stringify(scene.elements)}
+        initialData={{ elements: scene.elements as never, appState: scene.appState, scrollToContent: true }}
+        viewModeEnabled
+      />
+    </div>
+  );
+}
+
 function ExperimentPage({ slug }: { slug: string }) {
-  const [experiment, setExperiment] = useState<(Experiment & { method: string }) | null>(null);
+  const [experiment, setExperiment] = useState<OpenedExperiment | null>(null);
   const [title, setTitle] = useState("");
   const [status, setStatus] = useState("");
+  const [chat, setChat] = useState<Message[]>([]);
+  const [scene, setScene] = useState<Scene | null>(null);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
-    fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e) => { setExperiment(e); setTitle(e.title); });
+    fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
+      setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene);
+    });
   }, [slug]);
 
   async function rename(e: FormEvent) {
@@ -115,19 +140,72 @@ function ExperimentPage({ slug }: { slug: string }) {
     }
   }
 
+  async function sendMessage(e: FormEvent) {
+    e.preventDefault();
+    const message = draft;
+    setDraft("");
+    setStatus("");
+    setBusy(true);
+    setChat((c) => [...c, { role: "user", text: message }, { role: "agent", text: "" }]);
+    const r = await fetch(`/api/experiments/${slug}/chat`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }),
+    });
+    if (!r.ok) {
+      setStatus((await r.json()).detail);
+      setChat((c) => c.slice(0, -2));
+      setDraft(message);
+      setBusy(false);
+      return;
+    }
+    const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const events = (buffer + value).split("\n\n");
+      buffer = events.pop()!;
+      for (const raw of events) {
+        const event = JSON.parse(raw.slice("data: ".length));
+        if (event.type === "text") setChat((c) => [...c.slice(0, -1), { role: "agent", text: c[c.length - 1].text + event.delta }]);
+        if (event.type === "scene") setScene(event.scene);
+      }
+    }
+    setBusy(false);
+  }
+
   if (!experiment) return <main><p>Loading…</p></main>;
   return (
-    <main>
-      <h1>{experiment.title}</h1>
-      <p>{FRAMEWORKS[experiment.framework]} · {experiment.status === "draft" ? "Draft" : "Validated"} · folder: {experiment.slug}</p>
-      <form onSubmit={rename}>
-        <label htmlFor="rename">Title</label>{" "}
-        <input id="rename" value={title} onChange={(e) => setTitle(e.target.value)} required maxLength={200} />{" "}
-        <button type="submit">Rename</button>
-      </form>
-      <p role="status">{status}</p>
-      <h2>Method</h2>
-      <pre style={{ whiteSpace: "pre-wrap" }}>{experiment.method}</pre>
+    <main style={{ display: "grid", gridTemplateColumns: "minmax(320px, 2fr) 3fr", gap: 16, height: "calc(100vh - 60px)" }}>
+      <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+        <h1>{experiment.title}</h1>
+        <p>{FRAMEWORKS[experiment.framework]} · {experiment.status === "draft" ? "Draft" : "Validated"} · folder: {experiment.slug}</p>
+        <details>
+          <summary>Title and Method</summary>
+          <form onSubmit={rename}>
+            <label htmlFor="rename">Title</label>{" "}
+            <input id="rename" value={title} onChange={(e) => setTitle(e.target.value)} required maxLength={200} />{" "}
+            <button type="submit">Rename</button>
+          </form>
+          <h2>Method</h2>
+          <pre style={{ whiteSpace: "pre-wrap" }}>{experiment.method}</pre>
+        </details>
+        <ol aria-label="Chat" aria-live="polite" style={{ flex: 1, overflowY: "auto", listStyle: "none", padding: 0 }}>
+          {chat.map((m, i) => (
+            <li key={i} style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>
+              <strong>{m.role === "user" ? "You" : "Agent"}:</strong> {m.text || (busy ? "…" : "")}
+            </li>
+          ))}
+        </ol>
+        <form onSubmit={sendMessage}>
+          <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
+          <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy} />
+          <button type="submit" disabled={busy}>{busy ? "Working…" : "Send"}</button>
+        </form>
+        <p role="status">{status}</p>
+      </section>
+      <section aria-label="Workflow Diagram">
+        {scene ? <Diagram scene={scene} /> : <p>No Design yet: the Workflow Diagram appears after the agent's first Design.</p>}
+      </section>
     </main>
   );
 }
