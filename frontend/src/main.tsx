@@ -182,6 +182,7 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [openAssumptions, setOpenAssumptions] = useState<string[]>([]);
+  const [exporting, setExporting] = useState(false);
   // the saved state: also used to discard everything a failed turn showed
   const load = () => fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
     setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e); setOpenAssumptions(e.assumptions);
@@ -254,6 +255,21 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
     setBusy(false);
   }
 
+  async function validate() {
+    if (openAssumptions.length && !confirm(
+      `These Assumptions are still open:\n\n${openAssumptions.map((a) => `• ${a}`).join("\n")}\n\nValidate anyway?`)) return;
+    setExporting(true);
+    setStatus("Writing the experiment code… the chat is locked until it finishes.");
+    try {
+      const validated: Experiment = await send(`/api/experiments/${slug}/validate`, "POST", {});
+      setExperiment({ ...experiment!, ...validated });
+      setStatus(`Validated: the code is in ~/.cogcraft/experiments/${slug}/code`);
+    } catch (err) {
+      setStatus((err as Error).message);
+    }
+    setExporting(false);
+  }
+
   function retry(index: number) {
     const message = (chat[index] as { text: string }).text;
     setChat((c) => c.filter((_, i) => i !== index));
@@ -267,7 +283,10 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
     <main style={{ display: "grid", gridTemplateColumns: "minmax(320px, 2fr) 3fr", gap: 16, height: "calc(100vh - 60px)" }}>
       <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
         <h1>{experiment.title}</h1>
-        <p>{FRAMEWORKS[experiment.framework]} · {experiment.status === "draft" ? "Draft" : "Validated"} · folder: {experiment.slug}</p>
+        <p>
+          {FRAMEWORKS[experiment.framework]} · {experiment.status === "draft" ? "Draft" : "Validated"} · folder: {experiment.slug}{" "}
+          <button onClick={validate} disabled={busy || exporting || !scene}>{exporting ? "Writing code…" : "Validate"}</button>
+        </p>
         <details>
           <summary>Title and Method</summary>
           <form onSubmit={rename}>
@@ -283,7 +302,7 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
             <li key={i} style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>
               {m.role === "questions"
                 ? (i === lastRound && roundPending
-                  ? <QuestionRound key={i} questions={m.questions} onAnswer={sendMessage} disabled={busy} />
+                  ? <QuestionRound key={i} questions={m.questions} onAnswer={sendMessage} disabled={busy || exporting} />
                   : <ol>{m.questions.map((q, j) => <li key={j}><strong>{q.title}</strong>: {q.body}</li>)}</ol>)
                 : m.role === "note"
                 ? <em>{m.text}</em>
@@ -305,12 +324,12 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
           </details>
         )}
         {!scene && chat.length > 0 && (
-          <button onClick={() => sendMessage(DESIGN_IT_NOW)} disabled={busy}>Design it now</button>
+          <button onClick={() => sendMessage(DESIGN_IT_NOW)} disabled={busy || exporting}>Design it now</button>
         )}
         <form onSubmit={submit}>
           <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
-          <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy} />
-          <button type="submit" disabled={busy}>{busy ? "Working…" : "Send"}</button>
+          <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy || exporting} />
+          <button type="submit" disabled={busy || exporting}>{busy ? "Working…" : "Send"}</button>
         </form>
         <p role="status">{status}</p>
       </section>
