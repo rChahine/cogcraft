@@ -270,6 +270,12 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
     setExporting(false);
   }
 
+  async function backToDraft() {
+    const reopened: Experiment = await send(`/api/experiments/${slug}/reopen`, "POST", {});
+    setExperiment({ ...experiment!, ...reopened });
+    setStatus("Back to Draft: you can change the Experiment and validate it again (this replaces its code/ folder).");
+  }
+
   function retry(index: number) {
     const message = (chat[index] as { text: string }).text;
     setChat((c) => c.filter((_, i) => i !== index));
@@ -279,13 +285,16 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   if (!experiment) return <main><p>Loading…</p></main>;
   const lastRound = chat.map((m) => m.role).lastIndexOf("questions");
   const roundPending = lastRound >= 0 && !chat.slice(lastRound).some((m) => m.role === "user");
+  const locked = busy || exporting || experiment.status === "validated";
   return (
     <main style={{ display: "grid", gridTemplateColumns: "minmax(320px, 2fr) 3fr", gap: 16, height: "calc(100vh - 60px)" }}>
       <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
         <h1>{experiment.title}</h1>
         <p>
           {FRAMEWORKS[experiment.framework]} · {experiment.status === "draft" ? "Draft" : "Validated"} · folder: {experiment.slug}{" "}
-          <button onClick={validate} disabled={busy || exporting || !scene}>{exporting ? "Writing code…" : "Validate"}</button>
+          {experiment.status === "validated"
+            ? <button onClick={backToDraft}>Back to Draft</button>
+            : <button onClick={validate} disabled={busy || exporting || !scene}>{exporting ? "Writing code…" : "Validate"}</button>}
         </p>
         <details>
           <summary>Title and Method</summary>
@@ -302,7 +311,7 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
             <li key={i} style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>
               {m.role === "questions"
                 ? (i === lastRound && roundPending
-                  ? <QuestionRound key={i} questions={m.questions} onAnswer={sendMessage} disabled={busy || exporting} />
+                  ? <QuestionRound key={i} questions={m.questions} onAnswer={sendMessage} disabled={locked} />
                   : <ol>{m.questions.map((q, j) => <li key={j}><strong>{q.title}</strong>: {q.body}</li>)}</ol>)
                 : m.role === "note"
                 ? <em>{m.text}</em>
@@ -324,13 +333,17 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
           </details>
         )}
         {!scene && chat.length > 0 && (
-          <button onClick={() => sendMessage(DESIGN_IT_NOW)} disabled={busy || exporting}>Design it now</button>
+          <button onClick={() => sendMessage(DESIGN_IT_NOW)} disabled={locked}>Design it now</button>
         )}
-        <form onSubmit={submit}>
-          <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
-          <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy || exporting} />
-          <button type="submit" disabled={busy || exporting}>{busy ? "Working…" : "Send"}</button>
-        </form>
+        {experiment.status === "validated"
+          ? <p>This Experiment is Validated. Move it back to Draft to change it.</p>
+          : (
+          <form onSubmit={submit}>
+            <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
+            <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={locked} />
+            <button type="submit" disabled={locked}>{busy ? "Working…" : "Send"}</button>
+          </form>
+          )}
         <p role="status">{status}</p>
       </section>
       <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
