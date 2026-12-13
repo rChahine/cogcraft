@@ -184,6 +184,8 @@ def create_app(home: Path) -> FastAPI:
         if slug in app.state.exporting:
             raise HTTPException(409, "The experiment code is being written; the chat is locked until it finishes.")
         experiment = json.loads((path / "experiment.json").read_text("utf-8"))
+        if experiment["status"] == "validated":
+            raise HTTPException(409, "This Experiment is Validated. Move it back to Draft to change it.")
         turn = Turn(experiment["framework"], (path / "method.md").read_text("utf-8"), read_design(path), read_revised(path))
         history, model = read_history(path), make_model()
 
@@ -250,6 +252,11 @@ def create_app(home: Path) -> FastAPI:
         finally:
             app.state.exporting.discard(slug)
         return save(slug, experiment | {"status": "validated", "updated": now()})
+
+    @app.post("/api/experiments/{slug}/reopen")
+    def back_to_draft(slug: str = Slug):
+        experiment = json.loads((folder(slug) / "experiment.json").read_text("utf-8"))
+        return save(slug, experiment | {"status": "draft", "updated": now()})
 
     @app.get("/api/settings")
     def get_settings():

@@ -112,3 +112,31 @@ def test_jspsych_check_requires_cdn_and_experiment_script(client, designed_jspsy
     use(monkeypatch, model)
     assert client.post(f"{designed_jspsych}/validate").json()["status"] == "validated"
     assert "jsPsych 8 from the CDN" in prompts[1] and "load the experiment" in prompts[2]
+
+
+def test_back_to_draft_then_reexport_replaces_only_code(client, home, designed, monkeypatch):
+    folder = home / "experiments" / "stroop"
+    model, _ = coder(GOOD + [{"path": "old_helper.py", "content": "x = 1\n"}])
+    use(monkeypatch, model)
+    client.post(f"{designed}/validate")
+    assert client.post(f"{designed}/chat", json={"message": "change"}).status_code == 409  # Validated: locked
+
+    assert client.post(f"{designed}/reopen").json()["status"] == "draft"
+    opened = client.get(designed).json()
+    assert opened["chat"] and opened["scene"]  # history and Diagram intact
+
+    model, _ = scripted(DESIGN_CHANGE)
+    use(monkeypatch, model)
+    assert events(client.post(f"{designed}/chat", json={"message": "change"}))[-1]["type"] == "done"
+    before = {f.name: f.read_bytes() for f in folder.iterdir() if f.is_file() and f.name != "experiment.json"}
+
+    model, _ = coder(GOOD)
+    use(monkeypatch, model)
+    assert client.post(f"{designed}/validate").json()["status"] == "validated"
+    assert sorted(p.name for p in (folder / "code").rglob("*") if p.is_file()) == ["README.md", "experiment.py"]
+    assert {f.name: f.read_bytes() for f in folder.iterdir() if f.is_file() and f.name != "experiment.json"} == before
+    assert not (folder / "code.old").exists() and not (folder / "code.tmp").exists()
+
+
+def test_reopen_unknown_experiment(client):
+    assert client.post("/api/experiments/nope/reopen").status_code == 404
