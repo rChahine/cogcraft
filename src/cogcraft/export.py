@@ -1,5 +1,6 @@
 """Validate: the code agent turns the Design into experiment code, checked before it reaches `code/`."""
 
+import re
 import shutil
 from pathlib import Path, PurePosixPath
 
@@ -28,7 +29,14 @@ INSTRUCTIONS = {
         "Write the Experiment as a PsychoPy 2025.x Coder script named experiment.py (plain Python using "
         "psychopy.visual, core, event, data and gui; no Builder .psyexp)."
     ),
+    "jspsych": (
+        "Write the Experiment as index.html plus experiment.js for jsPsych 8.x. index.html loads jsPsych and its "
+        "plugins from the unpkg CDN (https://unpkg.com/jspsych@8 with https://unpkg.com/jspsych@8/css/jspsych.css, "
+        "and plugins as https://unpkg.com/@jspsych/plugin-<name>@2), then <script src=\"experiment.js\"></script>."
+    ),
 }
+JSPSYCH_SCRIPT = re.compile(r'<script[^>]+src="https://unpkg\.com/jspsych@8[^"]*"')
+EXPERIMENT_SCRIPT = re.compile(r'<script[^>]+src="(\./)?experiment\.js"')
 
 code_agent = Agent(
     output_type=Code,
@@ -63,6 +71,14 @@ def check(framework: str, files: list[File]) -> str | None:
                     compile(f.content, f.path, "exec")
                 except SyntaxError as e:
                     return f"{f.path} line {e.lineno}: SyntaxError: {e.msg}"
+    if framework == "jspsych":
+        if not {"index.html", "experiment.js"} <= paths:
+            return "index.html and experiment.js are both required."
+        html = next(f.content for f in files if f.path == "index.html")
+        if not JSPSYCH_SCRIPT.search(html):
+            return 'index.html must load jsPsych 8 from the CDN: <script src="https://unpkg.com/jspsych@8"></script>.'
+        if not EXPERIMENT_SCRIPT.search(html):
+            return 'index.html must load the experiment: <script src="experiment.js"></script>.'
     return None
 
 
