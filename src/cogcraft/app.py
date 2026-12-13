@@ -1,4 +1,6 @@
 import json
+import logging
+import os
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -13,6 +15,7 @@ from fastapi import Body, FastAPI, HTTPException, Path as UrlPart
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic_ai import AgentRunResultEvent
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     FunctionToolResultEvent, ModelMessagesTypeAdapter, ModelRequest, ModelResponse,
     PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, ToolCallPart, UserPromptPart,
@@ -40,6 +43,21 @@ def make_model() -> AnthropicModel:
     if key is None:
         raise HTTPException(400, "Set your Anthropic API key in Settings first.")
     return AnthropicModel(MODEL, provider=AnthropicProvider(api_key=key))
+
+
+def write(path: Path, data: str | bytes) -> None:
+    """Replace a file atomically, so a crash mid-write never leaves it half-written."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    os.replace(tmp, path)
+
+
+def failure(error: Exception) -> dict:
+    if isinstance(error, ModelHTTPError) and error.status_code in (401, 403):
+        return {"type": "error", "settings": True, "message": "Anthropic rejected your API key. Update it in Settings, then retry."}
+    if isinstance(error, ModelHTTPError) and error.status_code == 429:
+        return {"type": "error", "settings": False, "message": "Anthropic is rate-limiting requests. Wait a moment, then retry."}
+    return {"type": "error", "settings": False, "message": f"The agent's turn failed ({error}). Nothing was changed; you can retry."}
 
 
 def sse(event: dict) -> str:
@@ -100,7 +118,7 @@ def create_app(home: Path) -> FastAPI:
         return experiments / slug
 
     def save(slug: str, experiment: dict) -> dict:
-        (experiments / slug / "experiment.json").write_text(json.dumps(experiment, indent=2), "utf-8")
+        write(experiments / slug / "experiment.json", json.dumps(experiment, indent=2))
         return experiment
 
     @app.post("/api/experiments", status_code=201)
@@ -153,26 +171,31 @@ def create_app(home: Path) -> FastAPI:
 
         async def events():
             result = None
-            async with design_agent.run_stream_events(message, message_history=history, deps=turn, model=model) as run:
-                async for event in run:
-                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
-                        yield sse({"type": "text", "delta": event.part.content})
-                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                        yield sse({"type": "text", "delta": event.delta.content_delta})
-                    elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_design":
-                        yield sse({"type": "scene", "scene": render(turn.design)})
-                    elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_method":
-                        yield sse({"type": "method", "note": event.part.content, "revised_method": turn.revised_method,
-                                   "method_diff": method_diff(turn.method, turn.revised_method)})
-                    elif isinstance(event, AgentRunResultEvent):
-                        result = event.result
+            try:
+                async with design_agent.run_stream_events(message, message_history=history, deps=turn, model=model) as run:
+                    async for event in run:
+                        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart) and event.part.content:
+                            yield sse({"type": "text", "delta": event.part.content})
+                        elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                            yield sse({"type": "text", "delta": event.delta.content_delta})
+                        elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_design":
+                            yield sse({"type": "scene", "scene": render(turn.design)})
+                        elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_method":
+                            yield sse({"type": "method", "note": event.part.content, "revised_method": turn.revised_method,
+                                       "method_diff": method_diff(turn.method, turn.revised_method)})
+                        elif isinstance(event, AgentRunResultEvent):
+                            result = event.result
+            except Exception as error:  # the turn failed: write nothing, let the researcher retry
+                logging.exception("Chat turn failed")
+                yield sse(failure(error))
+                return
             # files are written only once the whole turn has succeeded
             if turn.design:
-                (path / "design.json").write_text(turn.design.model_dump_json(indent=2), "utf-8")
-                (path / "workflow.excalidraw").write_text(json.dumps(render(turn.design), indent=1), "utf-8")
+                write(path / "design.json", turn.design.model_dump_json(indent=2))
+                write(path / "workflow.excalidraw", json.dumps(render(turn.design), indent=1))
             if turn.revised_method is not None:
-                (path / "method-revised.md").write_text(turn.revised_method, "utf-8")
-            (path / "chat.json").write_bytes(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+                write(path / "method-revised.md", turn.revised_method)
+            write(path / "chat.json", ModelMessagesTypeAdapter.dump_json(result.all_messages()))
             save(slug, experiment | {"updated": now()})
             yield sse({"type": "done"})
 
