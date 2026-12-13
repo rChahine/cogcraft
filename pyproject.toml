@@ -1,0 +1,22 @@
+[project]
+name = "cogcraft"
+version = "0.1.0"
+description = "Design cognitive experiments with an AI agent and export them to PsychoPy or jsPsych"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["fastapi", "uvicorn", "pywebview"]
+
+[project.scripts]
+cogcraft = "cogcraft.__main__:main"
+
+[dependency-groups]
+dev = ["pytest", "httpx2"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# the built frontend is gitignored but must ship in the wheel
+artifacts = ["src/cogcraft/static"]
