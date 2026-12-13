@@ -200,3 +200,46 @@ def test_failed_turn_changes_nothing_and_retry_works(client, home, experiment, m
     got = events(client.post(f"{experiment}/chat", json={"message": "99 trials"}))
     assert got[-1]["type"] == "done"
     assert [m["text"] for m in client.get(experiment).json()["chat"] if m["role"] == "user"] == ["Design it", "99 trials"]
+
+
+ROUND = {"questions": [
+    {"title": "Trial count", "body": "How many trials per block?", "recommended": "40"},
+    {"title": "Response keys", "body": "Which keys?", "recommended": "F and J"},
+]}
+
+
+def test_interview_round_is_shown_and_restored_without_a_design(client, home, experiment, monkeypatch):
+    model, seen = scripted((("ask_questions", ROUND),), reply=("Round 1.",))
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    got = events(client.post(f"{experiment}/chat", json={"message": "Start the Interview."}))
+
+    assert [e["type"] for e in got] == ["questions", "text", "done"]
+    assert got[0]["questions"] == ROUND["questions"]
+    assert "interview the researcher before designing" in seen[0][-1].instructions
+    assert not (home / "experiments" / "stroop" / "design.json").exists()
+    opened = client.get(experiment).json()
+    assert opened["chat"][-2:] == [{"role": "questions", "questions": ROUND["questions"]}, {"role": "agent", "text": "Round 1."}]
+    assert opened["scene"] is None
+
+
+def test_design_it_now_records_assumptions_and_first_revised_method(client, home, experiment, monkeypatch):
+    model, _ = scripted((("ask_questions", ROUND),), reply=("Round 1.",))
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    client.post(f"{experiment}/chat", json={"message": "Start the Interview."})
+
+    model, _ = scripted(DESIGN_CHANGE + (("set_assumptions", {"assumptions": ["40 trials", "F and J keys"]}),))
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    got = events(client.post(f"{experiment}/chat", json={"message": "Design it now."}))
+
+    assert got[-1] == {"type": "done", "assumptions": ["40 trials", "F and J keys"]}
+    folder = home / "experiments" / "stroop"
+    assert (folder / "design.json").exists() and (folder / "method-revised.md").read_text("utf-8") == REVISED
+    assert client.get(experiment).json()["assumptions"] == ["40 trials", "F and J keys"]
+
+
+def test_assumptions_follow_the_latest_list(client, experiment, monkeypatch):
+    for listed in (["40 trials", "F and J keys"], ["F and J keys"]):
+        model, _ = scripted((("set_assumptions", {"assumptions": listed}),))
+        monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+        client.post(f"{experiment}/chat", json={"message": "40 is right"})
+    assert client.get(experiment).json()["assumptions"] == ["F and J keys"]
