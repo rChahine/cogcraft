@@ -28,6 +28,7 @@ from keyring.errors import PasswordDeleteError
 
 from cogcraft.agent import MODEL, Turn, design_agent
 from cogcraft.design import Design, render
+from cogcraft.export import write_code
 
 STATIC = Path(__file__).parent / "static"
 KEYRING = ("cogcraft", "anthropic_api_key")
@@ -119,6 +120,7 @@ def create_app(home: Path) -> FastAPI:
     experiments = home / "experiments"
     experiments.mkdir(parents=True, exist_ok=True)
     app = FastAPI()
+    app.state.exporting = set()  # slugs whose code is being written: their chat is locked
 
     @app.get("/api/experiments")
     def list_experiments():
@@ -179,6 +181,8 @@ def create_app(home: Path) -> FastAPI:
     @app.post("/api/experiments/{slug}/chat")
     def send_message(message: str = Body(embed=True, min_length=1), slug: str = Slug):
         path = folder(slug)
+        if slug in app.state.exporting:
+            raise HTTPException(409, "The experiment code is being written; the chat is locked until it finishes.")
         experiment = json.loads((path / "experiment.json").read_text("utf-8"))
         turn = Turn(experiment["framework"], (path / "method.md").read_text("utf-8"), read_design(path), read_revised(path))
         history, model = read_history(path), make_model()
@@ -225,6 +229,27 @@ def create_app(home: Path) -> FastAPI:
     @app.delete("/api/experiments/{slug}", status_code=204)
     def delete_experiment(slug: str = Slug):
         send2trash(folder(slug))  # recoverable from the OS trash
+
+    @app.post("/api/experiments/{slug}/validate")
+    async def validate(slug: str = Slug):
+        path = folder(slug)
+        design = read_design(path)
+        if design is None:
+            raise HTTPException(400, "There is no Design to validate yet.")
+        if slug in app.state.exporting:
+            raise HTTPException(409, "The experiment code is already being written.")
+        model = make_model()
+        app.state.exporting.add(slug)
+        try:
+            method = read_revised(path) or (path / "method.md").read_text("utf-8")
+            experiment = json.loads((path / "experiment.json").read_text("utf-8"))
+            await write_code(model, experiment["framework"], design, method, path)
+        except Exception as error:
+            logging.exception("Export failed")
+            raise HTTPException(502, f"The experiment code could not be written: {error}. The Experiment is still a Draft.")
+        finally:
+            app.state.exporting.discard(slug)
+        return save(slug, experiment | {"status": "validated", "updated": now()})
 
     @app.get("/api/settings")
     def get_settings():
