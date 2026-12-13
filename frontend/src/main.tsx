@@ -98,9 +98,11 @@ function NewExperiment({ go }: { go: Go }) {
   );
 }
 
-type Message = { role: "user" | "agent"; text: string };
+type Message = { role: "user" | "agent" | "note"; text: string };
+type DiffLine = { op: "same" | "added" | "removed"; text: string };
+type Revised = { revised_method: string | null; method_diff: DiffLine[] | null };
 type Scene = { elements: readonly object[]; appState: object };
-type OpenedExperiment = Experiment & { method: string; chat: Message[]; scene: Scene | null };
+type OpenedExperiment = Experiment & Revised & { method: string; chat: Message[]; scene: Scene | null };
 
 function Diagram({ scene }: { scene: Scene }) {
   // remounted on every new scene: the Diagram is read-only, so there is no local state to keep
@@ -115,17 +117,40 @@ function Diagram({ scene }: { scene: Scene }) {
   );
 }
 
+const DIFF_STYLE = { same: {}, added: { background: "#d3f9d8" }, removed: { background: "#ffe3e3", textDecoration: "line-through" } };
+
+function RevisedMethod({ revised }: { revised: Revised }) {
+  const [compare, setCompare] = useState(false);
+  if (revised.revised_method === null) return <p>No Revised Method yet: the agent writes it with the first Design.</p>;
+  return (
+    <div style={{ overflowY: "auto", height: "100%" }}>
+      <label><input type="checkbox" checked={compare} onChange={(e) => setCompare(e.target.checked)} /> Show changes since the original</label>
+      <pre style={{ whiteSpace: "pre-wrap" }}>
+        {compare
+          ? revised.method_diff!.map((line, i) => (
+            <div key={i} style={DIFF_STYLE[line.op]}>
+              {line.op === "added" ? "+ " : line.op === "removed" ? "− " : "  "}{line.text}
+            </div>
+          ))
+          : revised.revised_method}
+      </pre>
+    </div>
+  );
+}
+
 function ExperimentPage({ slug }: { slug: string }) {
   const [experiment, setExperiment] = useState<OpenedExperiment | null>(null);
   const [title, setTitle] = useState("");
   const [status, setStatus] = useState("");
   const [chat, setChat] = useState<Message[]>([]);
   const [scene, setScene] = useState<Scene | null>(null);
+  const [revised, setRevised] = useState<Revised>({ revised_method: null, method_diff: null });
+  const [tab, setTab] = useState<"diagram" | "method">("diagram");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
-      setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene);
+      setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e);
     });
   }, [slug]);
 
@@ -166,8 +191,17 @@ function ExperimentPage({ slug }: { slug: string }) {
       buffer = events.pop()!;
       for (const raw of events) {
         const event = JSON.parse(raw.slice("data: ".length));
-        if (event.type === "text") setChat((c) => [...c.slice(0, -1), { role: "agent", text: c[c.length - 1].text + event.delta }]);
+        if (event.type === "text") setChat((c) => c[c.length - 1].role === "agent"
+          ? [...c.slice(0, -1), { role: "agent", text: c[c.length - 1].text + event.delta }]
+          : [...c, { role: "agent", text: event.delta }]);
         if (event.type === "scene") setScene(event.scene);
+        if (event.type === "method") {
+          setRevised(event);
+          // the note goes before the agent's reply if that reply hasn't started yet
+          setChat((c) => c[c.length - 1].role === "agent" && c[c.length - 1].text === ""
+            ? [...c.slice(0, -1), { role: "note", text: event.note }, c[c.length - 1]]
+            : [...c, { role: "note", text: event.note }]);
+        }
       }
     }
     setBusy(false);
@@ -192,7 +226,9 @@ function ExperimentPage({ slug }: { slug: string }) {
         <ol aria-label="Chat" aria-live="polite" style={{ flex: 1, overflowY: "auto", listStyle: "none", padding: 0 }}>
           {chat.map((m, i) => (
             <li key={i} style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>
-              <strong>{m.role === "user" ? "You" : "Agent"}:</strong> {m.text || (busy ? "…" : "")}
+              {m.role === "note"
+                ? <em>{m.text}</em>
+                : <><strong>{m.role === "user" ? "You" : "Agent"}:</strong> {m.text || (busy ? "…" : "")}</>}
             </li>
           ))}
         </ol>
@@ -203,8 +239,16 @@ function ExperimentPage({ slug }: { slug: string }) {
         </form>
         <p role="status">{status}</p>
       </section>
-      <section aria-label="Workflow Diagram">
-        {scene ? <Diagram scene={scene} /> : <p>No Design yet: the Workflow Diagram appears after the agent's first Design.</p>}
+      <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+        <div role="tablist">
+          <button role="tab" aria-selected={tab === "diagram"} onClick={() => setTab("diagram")}>Diagram</button>{" "}
+          <button role="tab" aria-selected={tab === "method"} onClick={() => setTab("method")}>Revised Method</button>
+        </div>
+        <div role="tabpanel" style={{ flex: 1, minHeight: 0 }}>
+          {tab === "method" ? <RevisedMethod revised={revised} />
+            : scene ? <Diagram scene={scene} />
+            : <p>No Design yet: the Workflow Diagram appears after the agent's first Design.</p>}
+        </div>
       </section>
     </main>
   );

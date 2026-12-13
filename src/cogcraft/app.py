@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
+import difflib
+
 import anthropic
 import keyring
 from fastapi import Body, FastAPI, HTTPException, Path as UrlPart
@@ -13,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic_ai import AgentRunResultEvent
 from pydantic_ai.messages import (
     FunctionToolResultEvent, ModelMessagesTypeAdapter, ModelRequest, ModelResponse,
-    PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, UserPromptPart,
+    PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, ToolCallPart, UserPromptPart,
 )
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -45,14 +47,29 @@ def sse(event: dict) -> str:
 
 
 def chat_view(messages) -> list[dict]:
-    """The chat as the researcher sees it: their prompts and the agent's text, without tool calls."""
-    view = []
+    """The chat as the researcher sees it: their prompts, the agent's text and Revised Method notes."""
+    view: list[dict] = []
     for message in messages:
-        kinds = (UserPromptPart, "user") if isinstance(message, ModelRequest) else (TextPart, "agent")
-        text = "".join(part.content for part in message.parts if isinstance(part, kinds[0]) and isinstance(part.content, str))
-        if text:
-            view.append({"role": kinds[1], "text": text})
+        for part in message.parts:
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                view.append({"role": "user", "text": part.content})
+            elif isinstance(part, TextPart) and view and view[-1]["role"] == "agent":
+                view[-1]["text"] += part.content
+            elif isinstance(part, TextPart):
+                view.append({"role": "agent", "text": part.content})
+            elif isinstance(part, ToolCallPart) and part.tool_name == "update_method":
+                view.append({"role": "note", "text": f"Revised Method updated: {part.args_as_dict().get('summary', '')}"})
     return view
+
+
+def method_diff(original: str, revised: str) -> list[dict]:
+    """Line diff of the Revised Method against the original Method."""
+    a, b = original.splitlines(), revised.splitlines()
+    lines = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        lines += [{"op": "removed", "text": t} for t in a[i1:i2] if op != "equal"]
+        lines += [{"op": "same" if op == "equal" else "added", "text": t} for t in b[j1:j2]]
+    return lines
 
 
 def slugify(title: str) -> str:
@@ -111,21 +128,27 @@ def create_app(home: Path) -> FastAPI:
         design = path / "design.json"
         return Design.model_validate_json(design.read_bytes()) if design.exists() else None
 
+    def read_revised(path: Path) -> str | None:
+        revised = path / "method-revised.md"
+        return revised.read_text("utf-8") if revised.exists() else None
+
     @app.get("/api/experiments/{slug}")
     def open_experiment(slug: str = Slug):
         path = folder(slug)
-        design = read_design(path)
+        design, method, revised = read_design(path), (path / "method.md").read_text("utf-8"), read_revised(path)
         return json.loads((path / "experiment.json").read_text("utf-8")) | {
-            "method": (path / "method.md").read_text("utf-8"),
+            "method": method,
             "chat": chat_view(read_history(path)),
             "scene": render(design) if design else None,
+            "revised_method": revised,
+            "method_diff": method_diff(method, revised) if revised is not None else None,
         }
 
     @app.post("/api/experiments/{slug}/chat")
     def send_message(message: str = Body(embed=True, min_length=1), slug: str = Slug):
         path = folder(slug)
         experiment = json.loads((path / "experiment.json").read_text("utf-8"))
-        turn = Turn(experiment["framework"], (path / "method.md").read_text("utf-8"), read_design(path))
+        turn = Turn(experiment["framework"], (path / "method.md").read_text("utf-8"), read_design(path), read_revised(path))
         history, model = read_history(path), make_model()
 
         async def events():
@@ -136,14 +159,19 @@ def create_app(home: Path) -> FastAPI:
                         yield sse({"type": "text", "delta": event.part.content})
                     elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
                         yield sse({"type": "text", "delta": event.delta.content_delta})
-                    elif isinstance(event, FunctionToolResultEvent) and turn.design:
+                    elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_design":
                         yield sse({"type": "scene", "scene": render(turn.design)})
+                    elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_method":
+                        yield sse({"type": "method", "note": event.part.content, "revised_method": turn.revised_method,
+                                   "method_diff": method_diff(turn.method, turn.revised_method)})
                     elif isinstance(event, AgentRunResultEvent):
                         result = event.result
             # files are written only once the whole turn has succeeded
             if turn.design:
                 (path / "design.json").write_text(turn.design.model_dump_json(indent=2), "utf-8")
                 (path / "workflow.excalidraw").write_text(json.dumps(render(turn.design), indent=1), "utf-8")
+            if turn.revised_method is not None:
+                (path / "method-revised.md").write_text(turn.revised_method, "utf-8")
             (path / "chat.json").write_bytes(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
             save(slug, experiment | {"updated": now()})
             yield sse({"type": "done"})
