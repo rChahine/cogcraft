@@ -98,7 +98,7 @@ function NewExperiment({ go }: { go: Go }) {
   );
 }
 
-type Message = { role: "user" | "agent" | "note"; text: string };
+type Message = { role: "user" | "agent" | "note"; text: string; failed?: { message: string; settings: boolean } };
 type DiffLine = { op: "same" | "added" | "removed"; text: string };
 type Revised = { revised_method: string | null; method_diff: DiffLine[] | null };
 type Scene = { elements: readonly object[]; appState: object };
@@ -138,7 +138,7 @@ function RevisedMethod({ revised }: { revised: Revised }) {
   );
 }
 
-function ExperimentPage({ slug }: { slug: string }) {
+function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   const [experiment, setExperiment] = useState<OpenedExperiment | null>(null);
   const [title, setTitle] = useState("");
   const [status, setStatus] = useState("");
@@ -148,11 +148,11 @@ function ExperimentPage({ slug }: { slug: string }) {
   const [tab, setTab] = useState<"diagram" | "method">("diagram");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
-      setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e);
-    });
-  }, [slug]);
+  // the saved state: also used to discard everything a failed turn showed
+  const load = () => fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
+    setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e);
+  });
+  useEffect(() => { load(); }, [slug]);
 
   async function rename(e: FormEvent) {
     e.preventDefault();
@@ -165,10 +165,13 @@ function ExperimentPage({ slug }: { slug: string }) {
     }
   }
 
-  async function sendMessage(e: FormEvent) {
+  async function submit(e: FormEvent) {
     e.preventDefault();
-    const message = draft;
     setDraft("");
+    await sendMessage(draft);
+  }
+
+  async function sendMessage(message: string) {
     setStatus("");
     setBusy(true);
     setChat((c) => [...c, { role: "user", text: message }, { role: "agent", text: "" }]);
@@ -184,6 +187,9 @@ function ExperimentPage({ slug }: { slug: string }) {
     }
     const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
+    let outcome: { type: string; message?: string; settings?: boolean } = {
+      type: "error", message: "The connection to Cogcraft's backend was lost. Nothing was changed; you can retry.", settings: false,
+    };
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -195,6 +201,7 @@ function ExperimentPage({ slug }: { slug: string }) {
           ? [...c.slice(0, -1), { role: "agent", text: c[c.length - 1].text + event.delta }]
           : [...c, { role: "agent", text: event.delta }]);
         if (event.type === "scene") setScene(event.scene);
+        if (event.type === "done" || event.type === "error") outcome = event;
         if (event.type === "method") {
           setRevised(event);
           // the note goes before the agent's reply if that reply hasn't started yet
@@ -204,7 +211,17 @@ function ExperimentPage({ slug }: { slug: string }) {
         }
       }
     }
+    if (outcome.type === "error") {
+      await load();
+      setChat((c) => [...c, { role: "user", text: message, failed: { message: outcome.message!, settings: outcome.settings! } }]);
+    }
     setBusy(false);
+  }
+
+  function retry(index: number) {
+    const message = chat[index].text;
+    setChat((c) => c.filter((_, i) => i !== index));
+    sendMessage(message);
   }
 
   if (!experiment) return <main><p>Loading…</p></main>;
@@ -229,10 +246,17 @@ function ExperimentPage({ slug }: { slug: string }) {
               {m.role === "note"
                 ? <em>{m.text}</em>
                 : <><strong>{m.role === "user" ? "You" : "Agent"}:</strong> {m.text || (busy ? "…" : "")}</>}
+              {m.failed && (
+                <div role="alert">
+                  {m.failed.message}{" "}
+                  <button onClick={() => retry(i)} disabled={busy}>Retry</button>{" "}
+                  {m.failed.settings && <button onClick={() => go({ name: "settings" })}>Open Settings</button>}
+                </div>
+              )}
             </li>
           ))}
         </ol>
-        <form onSubmit={sendMessage}>
+        <form onSubmit={submit}>
           <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
           <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy} />
           <button type="submit" disabled={busy}>{busy ? "Working…" : "Send"}</button>
@@ -307,7 +331,7 @@ function App() {
       </nav>
       {page.name === "home" ? <Home go={setPage} />
         : page.name === "new" ? <NewExperiment go={setPage} />
-        : page.name === "experiment" ? <ExperimentPage slug={page.slug} />
+        : page.name === "experiment" ? <ExperimentPage slug={page.slug} go={setPage} />
         : <Settings notice={page.notice} />}
     </>
   );

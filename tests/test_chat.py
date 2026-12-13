@@ -2,6 +2,7 @@ import json
 
 import keyring
 import pytest
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
@@ -158,3 +159,44 @@ def test_instructions_state_the_design_change_rule(client, experiment, monkeypat
     client.post(f"{experiment}/chat", json={"message": "Design it"})
     rule = seen[0][-1].instructions
     assert "Design Change" in rule and "Presentation Change" in rule and "When in doubt, treat it as a Design Change" in rule
+
+
+def failing_after_tool_call(error):
+    """Calls update_design (so the in-memory Design changes), then the model fails."""
+    async def stream(messages, info):
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in last.parts):
+            raise error
+        grey = json.loads(json.dumps(DESIGN))
+        grey["blocks"][0]["trial_count"] = 99
+        yield {0: DeltaToolCall(name="update_design", json_args=json.dumps({"design": grey}), tool_call_id="call-0")}
+
+    return FunctionModel(stream_function=stream)
+
+
+def snapshot(folder):
+    return {f.name: f.read_bytes() for f in folder.iterdir()}
+
+
+@pytest.mark.parametrize("error, settings, wording", [
+    (ModelHTTPError(401, "claude-opus-5-5"), True, "rejected your API key"),
+    (ModelHTTPError(429, "claude-opus-5-5"), False, "rate-limiting"),
+    (ModelHTTPError(500, "claude-opus-5-5"), False, "Nothing was changed"),
+])
+def test_failed_turn_changes_nothing_and_retry_works(client, home, experiment, monkeypatch, error, settings, wording):
+    model, _ = scripted(DESIGN_CHANGE)
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    client.post(f"{experiment}/chat", json={"message": "Design it"})
+    folder = home / "experiments" / "stroop"
+    before = snapshot(folder)
+
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: failing_after_tool_call(error))
+    got = events(client.post(f"{experiment}/chat", json={"message": "99 trials"}))
+    assert got[-1]["type"] == "error" and got[-1]["settings"] is settings and wording in got[-1]["message"]
+    assert snapshot(folder) == before
+
+    model, _ = scripted()
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    got = events(client.post(f"{experiment}/chat", json={"message": "99 trials"}))
+    assert got[-1]["type"] == "done"
+    assert [m["text"] for m in client.get(experiment).json()["chat"] if m["role"] == "user"] == ["Design it", "99 trials"]
