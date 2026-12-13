@@ -4,10 +4,16 @@ Open-source desktop app to design cognitive experiments with an AI agent and exp
 
 ## Install
 
+Cogcraft is not on PyPI yet. Install it from a clone (requires Python 3.11+, Node and [uv](https://docs.astral.sh/uv/)):
+
 ```
-uv tool install cogcraft    # or: pipx install cogcraft
+git clone https://github.com/rChahine/cogcraft && cd cogcraft
+cd frontend && npm install && npm run build && cd ..   # the UI must be built before installing
+uv tool install .                                      # or: pipx install .
 cogcraft
 ```
+
+To update after pulling: rebuild the UI, then `uv tool install --reinstall .`
 
 Experiments are stored in `~/.cogcraft/experiments/`.
 
