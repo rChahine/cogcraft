@@ -19,8 +19,8 @@ DESIGN = {"blocks": [{
 }]}
 
 
-def scripted(design=DESIGN, reply=("Built the ", "Design.")):
-    """First model call: update_design. After the tool result: stream the reply text."""
+def scripted(calls=(("update_design", {"design": DESIGN}),), reply=("Built the ", "Design.")):
+    """First model call: the given tool calls. After the tool results: stream the reply text."""
     seen = []
 
     async def stream(messages, info):
@@ -30,7 +30,7 @@ def scripted(design=DESIGN, reply=("Built the ", "Design.")):
             for chunk in reply:
                 yield chunk
         else:
-            yield {0: DeltaToolCall(name="update_design", json_args=json.dumps({"design": design}), tool_call_id="call-1")}
+            yield {i: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f"call-{i}") for i, (name, args) in enumerate(calls)}
 
     return FunctionModel(stream_function=stream), seen
 
@@ -98,3 +98,63 @@ def test_agent_uses_opus_low_effort():
     keyring.set_password(*cogcraft.app.KEYRING, "sk-ant-test")
     assert cogcraft.app.make_model().model_name == "claude-opus-5-5"
     assert design_agent.model_settings["anthropic_effort"] == "low"
+
+
+REVISED = "Name the ink colour of colour words.\n\n40 trials, shuffled."
+DESIGN_CHANGE = (("update_design", {"design": DESIGN}), ("update_method", {"method": REVISED, "summary": "40 shuffled trials"}))
+
+
+def test_design_change_updates_revised_method(client, home, experiment, monkeypatch):
+    model, _ = scripted(DESIGN_CHANGE, reply=("Done.",))
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    got = events(client.post(f"{experiment}/chat", json={"message": "40 shuffled trials"}))
+
+    method_event = next(e for e in got if e["type"] == "method")
+    assert method_event["note"] == "Revised Method updated: 40 shuffled trials"
+    assert method_event["revised_method"] == REVISED
+    folder = home / "experiments" / "stroop"
+    assert (folder / "method-revised.md").read_text("utf-8") == REVISED
+    assert (folder / "method.md").read_text("utf-8") == STROOP["method"]
+
+    opened = client.get(experiment).json()
+    assert opened["chat"] == [
+        {"role": "user", "text": "40 shuffled trials"},
+        {"role": "note", "text": "Revised Method updated: 40 shuffled trials"},
+        {"role": "agent", "text": "Done."},
+    ]
+    assert opened["revised_method"] == REVISED
+    assert opened["method_diff"] == [
+        {"op": "same", "text": "Name the ink colour of colour words."},
+        {"op": "added", "text": ""},
+        {"op": "added", "text": "40 trials, shuffled."},
+    ]
+
+
+def test_presentation_change_leaves_revised_method_alone(client, home, experiment, monkeypatch):
+    model, _ = scripted(DESIGN_CHANGE)
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    client.post(f"{experiment}/chat", json={"message": "40 shuffled trials"})
+
+    grey = json.loads(json.dumps(DESIGN))
+    grey["blocks"][0]["trials"][0]["screens"][1]["presentation"] = "grey background"
+    model, _ = scripted((("update_design", {"design": grey}),))
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    got = events(client.post(f"{experiment}/chat", json={"message": "grey background"}))
+
+    assert "method" not in [e["type"] for e in got]
+    folder = home / "experiments" / "stroop"
+    assert (folder / "method-revised.md").read_text("utf-8") == REVISED
+    assert "grey background" in (folder / "design.json").read_text("utf-8")
+
+
+def test_no_revised_method_before_first_one(client, experiment):
+    opened = client.get(experiment).json()
+    assert opened["revised_method"] is None and opened["method_diff"] is None
+
+
+def test_instructions_state_the_design_change_rule(client, experiment, monkeypatch):
+    model, seen = scripted()
+    monkeypatch.setattr(cogcraft.app, "make_model", lambda: model)
+    client.post(f"{experiment}/chat", json={"message": "Design it"})
+    rule = seen[0][-1].instructions
+    assert "Design Change" in rule and "Presentation Change" in rule and "When in doubt, treat it as a Design Change" in rule
