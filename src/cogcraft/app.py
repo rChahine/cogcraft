@@ -77,7 +77,19 @@ def chat_view(messages) -> list[dict]:
                 view.append({"role": "agent", "text": part.content})
             elif isinstance(part, ToolCallPart) and part.tool_name == "update_method":
                 view.append({"role": "note", "text": f"Revised Method updated: {part.args_as_dict().get('summary', '')}"})
+            elif isinstance(part, ToolCallPart) and part.tool_name == "ask_questions":
+                view.append({"role": "questions", "questions": part.args_as_dict()["questions"]})
     return view
+
+
+def assumptions(messages) -> list[str]:
+    """The open Assumptions: the latest set_assumptions call."""
+    latest: list[str] = []
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, ToolCallPart) and part.tool_name == "set_assumptions":
+                latest = part.args_as_dict()["assumptions"]
+    return latest
 
 
 def method_diff(original: str, revised: str) -> list[dict]:
@@ -154,9 +166,11 @@ def create_app(home: Path) -> FastAPI:
     def open_experiment(slug: str = Slug):
         path = folder(slug)
         design, method, revised = read_design(path), (path / "method.md").read_text("utf-8"), read_revised(path)
+        history = read_history(path)
         return json.loads((path / "experiment.json").read_text("utf-8")) | {
             "method": method,
-            "chat": chat_view(read_history(path)),
+            "chat": chat_view(history),
+            "assumptions": assumptions(history),
             "scene": render(design) if design else None,
             "revised_method": revised,
             "method_diff": method_diff(method, revised) if revised is not None else None,
@@ -183,6 +197,8 @@ def create_app(home: Path) -> FastAPI:
                         elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "update_method":
                             yield sse({"type": "method", "note": event.part.content, "revised_method": turn.revised_method,
                                        "method_diff": method_diff(turn.method, turn.revised_method)})
+                        elif isinstance(event, FunctionToolResultEvent) and event.part.tool_name == "ask_questions":
+                            yield sse({"type": "questions", "questions": [q.model_dump() for q in turn.questions]})
                         elif isinstance(event, AgentRunResultEvent):
                             result = event.result
             except Exception as error:  # the turn failed: write nothing, let the researcher retry
@@ -197,7 +213,7 @@ def create_app(home: Path) -> FastAPI:
                 write(path / "method-revised.md", turn.revised_method)
             write(path / "chat.json", ModelMessagesTypeAdapter.dump_json(result.all_messages()))
             save(slug, experiment | {"updated": now()})
-            yield sse({"type": "done"})
+            yield sse({"type": "done", "assumptions": assumptions(result.all_messages())})
 
         return StreamingResponse(events(), media_type="text/event-stream")
 

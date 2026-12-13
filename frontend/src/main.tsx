@@ -98,11 +98,14 @@ function NewExperiment({ go }: { go: Go }) {
   );
 }
 
-type Message = { role: "user" | "agent" | "note"; text: string; failed?: { message: string; settings: boolean } };
+type Question = { title: string; body: string; recommended: string };
+type Message =
+  | { role: "user" | "agent" | "note"; text: string; failed?: { message: string; settings: boolean } }
+  | { role: "questions"; questions: Question[] };
 type DiffLine = { op: "same" | "added" | "removed"; text: string };
 type Revised = { revised_method: string | null; method_diff: DiffLine[] | null };
 type Scene = { elements: readonly object[]; appState: object };
-type OpenedExperiment = Experiment & Revised & { method: string; chat: Message[]; scene: Scene | null };
+type OpenedExperiment = Experiment & Revised & { method: string; chat: Message[]; scene: Scene | null; assumptions: string[] };
 
 function Diagram({ scene }: { scene: Scene }) {
   // remounted on every new scene: the Diagram is read-only, so there is no local state to keep
@@ -138,6 +141,36 @@ function RevisedMethod({ revised }: { revised: Revised }) {
   );
 }
 
+const START_INTERVIEW = "Start the Interview.";
+const DESIGN_IT_NOW = "Design it now: take your recommended answer for every open question.";
+
+function QuestionRound({ questions, onAnswer, disabled }: { questions: Question[]; onAnswer: (message: string) => void; disabled: boolean }) {
+  const [answers, setAnswers] = useState(questions.map((q) => q.recommended));
+  const answer = (chosen: string[]) => onAnswer("Answers:\n" + questions.map((q, i) =>
+    `Q${i + 1} (${q.title}): ${chosen[i]}${chosen[i] === q.recommended ? " (your recommendation)" : ""}`).join("\n"));
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); answer(answers); }}>
+      {questions.map((q, i) => (
+        <fieldset key={i}>
+          <legend><strong>Q{i + 1} · {q.title}</strong></legend>
+          <p style={{ whiteSpace: "pre-wrap" }}>{q.body}</p>
+          <label htmlFor={`answer-${i}`}>Answer (recommended: {q.recommended})</label><br />
+          <textarea id={`answer-${i}`} value={answers[i]} rows={2} style={{ width: "100%" }} required
+            onChange={(e) => setAnswers(answers.map((a, j) => (j === i ? e.target.value : a)))} />
+        </fieldset>
+      ))}
+      <button type="submit" disabled={disabled}>Send answers</button>{" "}
+      <button type="button" disabled={disabled} onClick={() => answer(questions.map((q) => q.recommended))}>Accept all recommendations</button>
+    </form>
+  );
+}
+
+// a note or question round goes before the agent's reply if that reply hasn't started yet
+function beforeEmptyReply(chat: Message[], entry: Message): Message[] {
+  const last = chat[chat.length - 1];
+  return last.role === "agent" && last.text === "" ? [...chat.slice(0, -1), entry, last] : [...chat, entry];
+}
+
 function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   const [experiment, setExperiment] = useState<OpenedExperiment | null>(null);
   const [title, setTitle] = useState("");
@@ -148,11 +181,14 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   const [tab, setTab] = useState<"diagram" | "method">("diagram");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [openAssumptions, setOpenAssumptions] = useState<string[]>([]);
   // the saved state: also used to discard everything a failed turn showed
   const load = () => fetch(`/api/experiments/${slug}`).then((r) => r.json()).then((e: OpenedExperiment) => {
-    setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e);
+    setExperiment(e); setTitle(e.title); setChat(e.chat); setScene(e.scene); setRevised(e); setOpenAssumptions(e.assumptions);
+    return e;
   });
-  useEffect(() => { load(); }, [slug]);
+  // a new Experiment starts with the Interview; only on opening, so a failed start doesn't loop
+  useEffect(() => { load().then((e) => { if (e.chat.length === 0) sendMessage(START_INTERVIEW); }); }, [slug]);
 
   async function rename(e: FormEvent) {
     e.preventDefault();
@@ -197,17 +233,17 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
       buffer = events.pop()!;
       for (const raw of events) {
         const event = JSON.parse(raw.slice("data: ".length));
-        if (event.type === "text") setChat((c) => c[c.length - 1].role === "agent"
-          ? [...c.slice(0, -1), { role: "agent", text: c[c.length - 1].text + event.delta }]
-          : [...c, { role: "agent", text: event.delta }]);
+        if (event.type === "text") setChat((c) => {
+          const last = c[c.length - 1];
+          return last.role === "agent" ? [...c.slice(0, -1), { role: "agent", text: last.text + event.delta }] : [...c, { role: "agent", text: event.delta }];
+        });
         if (event.type === "scene") setScene(event.scene);
         if (event.type === "done" || event.type === "error") outcome = event;
+        if (event.type === "done") setOpenAssumptions(event.assumptions);
+        if (event.type === "questions") setChat((c) => beforeEmptyReply(c, { role: "questions", questions: event.questions }));
         if (event.type === "method") {
           setRevised(event);
-          // the note goes before the agent's reply if that reply hasn't started yet
-          setChat((c) => c[c.length - 1].role === "agent" && c[c.length - 1].text === ""
-            ? [...c.slice(0, -1), { role: "note", text: event.note }, c[c.length - 1]]
-            : [...c, { role: "note", text: event.note }]);
+          setChat((c) => beforeEmptyReply(c, { role: "note", text: event.note }));
         }
       }
     }
@@ -219,12 +255,14 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
   }
 
   function retry(index: number) {
-    const message = chat[index].text;
+    const message = (chat[index] as { text: string }).text;
     setChat((c) => c.filter((_, i) => i !== index));
     sendMessage(message);
   }
 
   if (!experiment) return <main><p>Loading…</p></main>;
+  const lastRound = chat.map((m) => m.role).lastIndexOf("questions");
+  const roundPending = lastRound >= 0 && !chat.slice(lastRound).some((m) => m.role === "user");
   return (
     <main style={{ display: "grid", gridTemplateColumns: "minmax(320px, 2fr) 3fr", gap: 16, height: "calc(100vh - 60px)" }}>
       <section style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
@@ -243,10 +281,14 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
         <ol aria-label="Chat" aria-live="polite" style={{ flex: 1, overflowY: "auto", listStyle: "none", padding: 0 }}>
           {chat.map((m, i) => (
             <li key={i} style={{ whiteSpace: "pre-wrap", margin: "8px 0" }}>
-              {m.role === "note"
+              {m.role === "questions"
+                ? (i === lastRound && roundPending
+                  ? <QuestionRound key={i} questions={m.questions} onAnswer={sendMessage} disabled={busy} />
+                  : <ol>{m.questions.map((q, j) => <li key={j}><strong>{q.title}</strong>: {q.body}</li>)}</ol>)
+                : m.role === "note"
                 ? <em>{m.text}</em>
                 : <><strong>{m.role === "user" ? "You" : "Agent"}:</strong> {m.text || (busy ? "…" : "")}</>}
-              {m.failed && (
+              {m.role !== "questions" && m.failed && (
                 <div role="alert">
                   {m.failed.message}{" "}
                   <button onClick={() => retry(i)} disabled={busy}>Retry</button>{" "}
@@ -256,6 +298,15 @@ function ExperimentPage({ slug, go }: { slug: string; go: Go }) {
             </li>
           ))}
         </ol>
+        {openAssumptions.length > 0 && (
+          <details>
+            <summary>Open Assumptions ({openAssumptions.length})</summary>
+            <ul>{openAssumptions.map((a, i) => <li key={i}>{a}</li>)}</ul>
+          </details>
+        )}
+        {!scene && chat.length > 0 && (
+          <button onClick={() => sendMessage(DESIGN_IT_NOW)} disabled={busy}>Design it now</button>
+        )}
         <form onSubmit={submit}>
           <label htmlFor="message">{chat.length ? "Message" : "Ask the agent to design this Experiment from its Method"}</label><br />
           <textarea id="message" value={draft} onChange={(e) => setDraft(e.target.value)} required rows={3} style={{ width: "100%" }} disabled={busy} />
