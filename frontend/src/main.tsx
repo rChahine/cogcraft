@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
+type Experiment = { slug: string; title: string };
+
 function Home() {
-  const [experiments, setExperiments] = useState(null);
+  const [experiments, setExperiments] = useState<Experiment[] | null>(null);
   useEffect(() => {
     fetch("/api/experiments").then((r) => r.json()).then(setExperiments);
   }, []);
@@ -16,4 +18,4 @@ function Home() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<Home />);
+createRoot(document.getElementById("root")!).render(<Home />);
